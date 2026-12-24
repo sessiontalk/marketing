@@ -39,6 +39,9 @@ test("hosted/teams unchanged", () => {
 test("test-sequence softphone sample passes", () => {
   const out = buildTestSequence({ to: "a@b.co", sipDomain: "acme.us.sip.sessiontalk.io", sequence: "generic_softphone", trialEndsAt: ends });
   assert.equal(out.length, 6);
+  assert.equal(out[1].subject, "[TEST 2/6] Provision users with a QR code, desktop link or SSO");
+  assert.match(out[1].text, /https:\/\/sessiontalk\.io\/enterprise-softphone-sso/);
+  assert.match(out[1].text, /https:\/\/sessiontalk\.io\/softphone-provisioning/);
   assert.equal(out[5].subject, "[TEST 6/6] Your softphone trial ends on 5 November 2026");
   assert.equal(out[3].subject, "[TEST 4/6] Add messaging to your softphone");
 });
