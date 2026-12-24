@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { decide, dueAt, skipReason, TrialState } from "../src/lib/trialNurture/schedule";
 import { GENERIC_SOFTPHONE_COPY } from "../src/lib/trialNurture/copyHostedGeneric";
 import { NURTURE_FROM_EMAIL, NURTURE_REPLY_TO } from "../src/lib/email";
@@ -16,6 +16,8 @@ const D = 86_400_000;
 const H = 3_600_000;
 const t0 = new Date("2026-11-02T10:00:00Z");
 const pack = "/workspace/marketing/drips/softphone-messaging-rev-2026-11-09";
+/** Step 2 diverged from the Nov 2026 pack when SSO was added (24 Dec 2026). */
+const PACK_DIVERGED_STEPS = new Set([2]);
 
 const base = (o: Partial<TrialState> = {}): TrialState => ({
   enrolledAt: t0, product: "generic_softphone", trialStartedAt: t0,
@@ -26,18 +28,46 @@ const base = (o: Partial<TrialState> = {}): TrialState => ({
   unsubscribed: false, sentSteps: [], ...o,
 });
 
-test("verbatim copy vs pack html/*.txt bodies and sequence.json subjects", () => {
-  const seq = JSON.parse(readFileSync(`${pack}/html/sequence.json`, "utf8"));
+test("verbatim copy vs pack html/*.txt bodies and sequence.json subjects", (t) => {
   assert.equal(GENERIC_SOFTPHONE_COPY.length, 6);
+  assert.ok(GENERIC_SOFTPHONE_COPY.every((c) => c.final === true));
+  if (!existsSync(`${pack}/html/sequence.json`)) {
+    t.skip("pack not mounted at /workspace/marketing/drips/softphone-messaging-rev-2026-11-09");
+    return;
+  }
+  const seq = JSON.parse(readFileSync(`${pack}/html/sequence.json`, "utf8"));
   for (const c of GENERIC_SOFTPHONE_COPY) {
+    if (PACK_DIVERGED_STEPS.has(c.step)) continue;
     const txt = readFileSync(`${pack}/html/${String(c.step).padStart(2, "0")}.txt`, "utf8");
     const packBody = txt.replace(/\n$/, "");
     assert.equal(c.body, packBody, `step ${c.step} body`);
     const stepMeta = seq.steps.find((s: { step: number }) => s.step === c.step);
     assert.equal(c.subject, stepMeta.subject, `step ${c.step} subject`);
     assert.equal(c.preheader, stepMeta.preheader, `step ${c.step} preheader`);
-    assert.equal(c.final, true);
   }
+});
+
+test("step 2 subject and SSO section (approved 24 Dec 2026)", () => {
+  const step2 = GENERIC_SOFTPHONE_COPY.find((c) => c.step === 2)!;
+  assert.equal(step2.subject, "Provision users with a QR code, desktop link or SSO");
+  assert.equal(step2.preheader, "Get users into your softphone without typing SIP details by hand.");
+  assert.match(step2.body, /Or let users sign in with their work account: SSO/);
+  assert.match(step2.body, /https:\/\/sessiontalk\.io\/enterprise-softphone-sso/);
+  assert.match(step2.body, /https:\/\/sessiontalk\.io\/softphone-provisioning/);
+  assert.match(step2.body, /Microsoft Entra ID, Google Workspace, custom OpenID Connect \(OIDC\)/);
+  // QR / desktop paragraphs and placeholders unchanged
+  assert.match(step2.body, /On iPhone or Android: a QR code/);
+  assert.match(step2.body, /On Windows or macOS: a desktop setup link/);
+  assert.match(step2.body, /\{qr_docs_url\}/);
+  assert.match(step2.body, /\{desktop_link_docs_url\}/);
+  assert.match(step2.body, /\{desktop_setup_docs_url\}/);
+  assert.match(step2.body, /\{workspace_url\}/);
+  const html = step2.html || "";
+  assert.match(html, /Or let users sign in with their work account: SSO/);
+  assert.match(html, /href="https:\/\/sessiontalk\.io\/enterprise-softphone-sso"/);
+  assert.match(html, /href="https:\/\/sessiontalk\.io\/softphone-provisioning"/);
+  assert.match(html, /Enterprise softphone SSO/);
+  assert.match(html, /SessionCloud User Provisioning/);
 });
 
 test("sender Reply-To and softphone footer support@", () => {
