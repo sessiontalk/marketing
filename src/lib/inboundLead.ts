@@ -13,9 +13,26 @@ import {
 
 export const INBOUND_LEAD_FROM = NEWSLETTER_FROM_EMAIL; // SessionTalk <support@sessiontalk.co.uk>
 export const INBOUND_LEAD_REPLY_TO = NEWSLETTER_REPLY_TO; // support@sessiontalk.co.uk
+/** @deprecated Prefer LEAD_MAGNET_BY_ASSET[asset].emailSubject — kept for Enterprise byte-for-byte checks. */
 export const INBOUND_LEAD_EMAIL_SUBJECT = "Your Enterprise Softphone Rollout & Security Kit";
 export const INBOUND_LEAD_PERFORMED_BY = "website-lead-magnet";
 export const INBOUND_LEAD_CONSENT = "kit_and_product_updates";
+
+export const ENTERPRISE_SOFTPHONE_ASSET = "enterprise-softphone-rollout-security-kit";
+export const CONTACT_CENTER_LAUNCH_ASSET = "contact-center-launch-kit";
+
+export type LeadMagnetAssetId =
+  | typeof ENTERPRISE_SOFTPHONE_ASSET
+  | typeof CONTACT_CENTER_LAUNCH_ASSET;
+
+export interface LeadMagnetAssetConfig {
+  asset: LeadMagnetAssetId;
+  /** Canonical kit display name used for Opportunity / activity labels. */
+  kitName: string;
+  emailSubject: string;
+  text: (downloadUrl: string) => string;
+  html: (downloadUrl: string) => string;
+}
 
 const WEBMAIL_DOMAINS = new Set([
   "gmail.com",
@@ -44,7 +61,7 @@ export type InboundLeadAttribution = Partial<
 export interface InboundLeadInput {
   email: string;
   kitName: string;
-  asset?: string | null;
+  asset: string;
   sourcePage: string;
   attribution?: InboundLeadAttribution | null;
   downloadUrl?: string | null;
@@ -53,8 +70,9 @@ export interface InboundLeadInput {
 
 export interface ParsedInboundLead {
   email: string;
+  /** Canonical kit name from the server-side asset map (not the client string). */
   kitName: string;
-  asset: string | null;
+  asset: LeadMagnetAssetId;
   sourcePage: string;
   attribution: AdAttribution | null;
   downloadUrl: string | null;
@@ -111,7 +129,7 @@ export function activitySubject(kitName: string, sourcePage: string): string {
 
 export function activityBody(params: {
   kitName: string;
-  asset: string | null;
+  asset: string;
   sourcePage: string;
   attribution: AdAttribution | null;
 }): string {
@@ -135,6 +153,15 @@ export function activityBody(params: {
   return `${summary}\n\n\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\``;
 }
 
+function escapeHtmlAttr(url: string): string {
+  return url
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/** Enterprise Softphone kit — keep byte-for-byte stable. */
 export function kitDeliveryEmailText(downloadUrl: string): string {
   return `Hello,
 
@@ -154,12 +181,9 @@ SessionTalk Support
 https://sessiontalk.io`;
 }
 
+/** Enterprise Softphone kit — keep byte-for-byte stable. */
 export function kitDeliveryEmailHtml(downloadUrl: string): string {
-  const safeUrl = downloadUrl
-    .replace(/&/g, "&amp;")
-    .replace(/"/g, "&quot;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+  const safeUrl = escapeHtmlAttr(downloadUrl);
   return `<p>Hello,</p>
 <p>Thank you for requesting The Enterprise Softphone Rollout &amp; Security Kit.</p>
 <p>Download your PDF here (this link is valid for 48 hours):<br>
@@ -175,12 +199,79 @@ export function kitDeliveryEmailHtml(downloadUrl: string): string {
 <a href="https://sessiontalk.io">https://sessiontalk.io</a></p>`;
 }
 
-export function buildKitDeliveryEmail(to: string, downloadUrl: string): SendEmailParams {
+export function contactCenterKitDeliveryEmailText(downloadUrl: string): string {
+  return `Hello,
+
+Thank you for requesting The Contact Center Launch Kit.
+
+Download your PDF here (this link is valid for 48 hours):
+${downloadUrl}
+
+Inside the kit:
+- Planning and setup checklist
+- Queue and agent setup
+- A go-live test plan
+
+If you have any questions or would like help getting started, reply to this email or visit https://sessiontalk.io/book-a-demo.
+
+SessionTalk Support
+https://sessiontalk.io`;
+}
+
+export function contactCenterKitDeliveryEmailHtml(downloadUrl: string): string {
+  const safeUrl = escapeHtmlAttr(downloadUrl);
+  return `<p>Hello,</p>
+<p>Thank you for requesting The Contact Center Launch Kit.</p>
+<p>Download your PDF here (this link is valid for 48 hours):<br>
+<a href="${safeUrl}">${safeUrl}</a></p>
+<p>Inside the kit:</p>
+<ul>
+<li>Planning and setup checklist</li>
+<li>Queue and agent setup</li>
+<li>A go-live test plan</li>
+</ul>
+<p>If you have any questions or would like help getting started, reply to this email or visit <a href="https://sessiontalk.io/book-a-demo">https://sessiontalk.io/book-a-demo</a>.</p>
+<p>SessionTalk Support<br>
+<a href="https://sessiontalk.io">https://sessiontalk.io</a></p>`;
+}
+
+/** Server-side map: asset id → kit label + transactional email copy. */
+export const LEAD_MAGNET_BY_ASSET: Record<LeadMagnetAssetId, LeadMagnetAssetConfig> = {
+  [ENTERPRISE_SOFTPHONE_ASSET]: {
+    asset: ENTERPRISE_SOFTPHONE_ASSET,
+    kitName: "The Enterprise Softphone Rollout & Security Kit",
+    emailSubject: INBOUND_LEAD_EMAIL_SUBJECT,
+    text: kitDeliveryEmailText,
+    html: kitDeliveryEmailHtml,
+  },
+  [CONTACT_CENTER_LAUNCH_ASSET]: {
+    asset: CONTACT_CENTER_LAUNCH_ASSET,
+    kitName: "The Contact Center Launch Kit",
+    emailSubject: "Your Contact Center Launch Kit",
+    text: contactCenterKitDeliveryEmailText,
+    html: contactCenterKitDeliveryEmailHtml,
+  },
+};
+
+export function isKnownLeadMagnetAsset(asset: string): asset is LeadMagnetAssetId {
+  return Object.prototype.hasOwnProperty.call(LEAD_MAGNET_BY_ASSET, asset);
+}
+
+export function leadMagnetForAsset(asset: LeadMagnetAssetId): LeadMagnetAssetConfig {
+  return LEAD_MAGNET_BY_ASSET[asset];
+}
+
+export function buildKitDeliveryEmail(
+  to: string,
+  downloadUrl: string,
+  asset: LeadMagnetAssetId = ENTERPRISE_SOFTPHONE_ASSET
+): SendEmailParams {
+  const magnet = leadMagnetForAsset(asset);
   return {
     to,
-    subject: INBOUND_LEAD_EMAIL_SUBJECT,
-    text: kitDeliveryEmailText(downloadUrl),
-    html: kitDeliveryEmailHtml(downloadUrl),
+    subject: magnet.emailSubject,
+    text: magnet.text(downloadUrl),
+    html: magnet.html(downloadUrl),
     from: INBOUND_LEAD_FROM,
     replyTo: INBOUND_LEAD_REPLY_TO,
   };
@@ -200,8 +291,8 @@ export function parseInboundLeadBody(
     return { ok: false, error: { field: "email", message: "email is required and must be a valid address" } };
   }
 
-  const kitName = typeof raw.kitName === "string" ? raw.kitName.trim() : "";
-  if (!kitName) {
+  const kitNameRaw = typeof raw.kitName === "string" ? raw.kitName.trim() : "";
+  if (!kitNameRaw) {
     return { ok: false, error: { field: "kitName", message: "kitName is required" } };
   }
 
@@ -214,13 +305,28 @@ export function parseInboundLeadBody(
     return { ok: false, error: { field: "sourcePage", message: "sourcePage must be a site path like /enterprise-softphone-sso" } };
   }
 
-  let asset: string | null = null;
-  if (raw.asset !== undefined && raw.asset !== null) {
-    if (typeof raw.asset !== "string" || !raw.asset.trim()) {
-      return { ok: false, error: { field: "asset", message: "asset must be a non-empty string when provided" } };
-    }
-    asset = raw.asset.trim().slice(0, 255);
+  if (raw.asset === undefined || raw.asset === null || typeof raw.asset !== "string" || !raw.asset.trim()) {
+    return {
+      ok: false,
+      error: {
+        field: "asset",
+        message: "asset is required and must be a known lead-magnet id",
+      },
+    };
   }
+  const assetRaw = raw.asset.trim();
+  if (!isKnownLeadMagnetAsset(assetRaw)) {
+    return {
+      ok: false,
+      error: {
+        field: "asset",
+        message: `unknown asset "${assetRaw}"`,
+      },
+    };
+  }
+  const asset = assetRaw;
+  // Canonical kit label from the server-side map (client kitName is accepted but not trusted for CRM labels).
+  const kitName = leadMagnetForAsset(asset).kitName;
 
   let attribution: AdAttribution | null = null;
   if (raw.attribution !== undefined && raw.attribution !== null) {
@@ -451,7 +557,7 @@ export async function processInboundLead(
   };
 
   try {
-    await deps.sendEmail(buildKitDeliveryEmail(lead.email, lead.downloadUrl!));
+    await deps.sendEmail(buildKitDeliveryEmail(lead.email, lead.downloadUrl!, lead.asset));
   } catch (err) {
     const message = err instanceof Error ? err.message : "email delivery failed";
     return {
