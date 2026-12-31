@@ -1,26 +1,49 @@
 /**
- * Softphone sequence v2 (6 emails). Live drip before this PR was 5 emails (#14 / b656036).
- * In-flight rows in trial_nurture_steps use OLD indices. Remap by content key at read time.
+ * Softphone sequence v3 (9 emails).
  *
- * Content keys: 1 provisioning | 2 qr_desktop | 3 push_branding | 4 messaging (NEW)
- *               5 check_in (was 4) | 6 trial_ending (was 5)
+ * Content keys:
+ *   1 provisioning | 2 qr_desktop | 3 user_management (NEW)
+ *   4 push (rewritten; was push_branding at v2 step 3)
+ *   5 sso (NEW) | 6 scim (NEW)
+ *   7 messaging (was v2 step 4) | 8 check_in (was v2 step 5)
+ *   9 trial_ending (was v2 step 6)
  *
- * Legacy index → v2: 1→1, 2→2, 3→3, 4→5, 5→6
+ * v2 → v3 by content: 1→1, 2→2, 3→4, 4→7, 5→8, 6→9
+ * Pre-v2 (5-email) → v3: 1→1, 2→2, 3→4, 4→8, 5→9
  *
- * Version marker: step 0 / reason softphone_seq_v2 (lazy, per trial). Once present, stored
- * step numbers are v2 and must not be remapped. scripts/migrations/softphone-v2-renumber.sql
- * bulk-renumbers + stamps markers (DO NOT auto-run; required before go-live to avoid
- * UNIQUE (trial_account_id, step) conflicts when claiming new messaging as step 4).
+ * Version marker: step 0 / reason softphone_seq_v3.
+ * DB renumber (scripts/migrations/softphone-v3-renumber.sql + scripts/softphone-v3-renumber.ts)
+ * must be invoked explicitly before claiming new steps that reuse old indices; the worker HOLDS
+ * trials that still need remumber rather than mutating production rows automatically.
  *
- * Messaging catch-up (Nauman decision; code default = send once unless trial-ending done):
- * - trial_ending (6) already terminal → skip messaging (treat 4 as sent)
- * - else → allow messaging once as catch-up / on schedule (recommended default)
- * Alternate: also skip when check_in (5) already sent — set messagingCatchup:false
+ * Catch-up for NEW steps 3/5/6: send once on the next 1/day slot when overdue, unless
+ * trial_ending (9) is already terminal — then treat 3/5/6 as done so nothing follows the ending email.
  */
-export const SOFTPHONE_SEQUENCE_VERSION = 2;
+export const SOFTPHONE_SEQUENCE_VERSION = 3;
 export const SOFTPHONE_SEQ_MARKER_STEP = 0;
-export const SOFTPHONE_SEQ_MARKER_REASON = "softphone_seq_v2";
+export const SOFTPHONE_SEQ_MARKER_REASON = "softphone_seq_v3";
+/** Prior marker reason (v2). */
+export const SOFTPHONE_SEQ_V2_MARKER_REASON = "softphone_seq_v2";
 
+export const V2_SOFTPHONE_STEP_TO_V3: Readonly<Record<number, number>> = {
+  1: 1,
+  2: 2,
+  3: 4,
+  4: 7,
+  5: 8,
+  6: 9,
+};
+
+/** Pre-messaging (5-email) indices → v3. */
+export const V1_SOFTPHONE_STEP_TO_V3: Readonly<Record<number, number>> = {
+  1: 1,
+  2: 2,
+  3: 4,
+  4: 8,
+  5: 9,
+};
+
+/** Kept for older imports/tests that still name the v1→v2 table. */
 export const LEGACY_SOFTPHONE_STEP_TO_V2: Readonly<Record<number, number>> = {
   1: 1,
   2: 2,
@@ -32,54 +55,127 @@ export const LEGACY_SOFTPHONE_STEP_TO_V2: Readonly<Record<number, number>> = {
 export const SOFTPHONE_CONTENT_KEY: Readonly<Record<number, string>> = {
   1: "provisioning",
   2: "qr_desktop",
-  3: "push_branding",
-  4: "messaging",
-  5: "check_in",
-  6: "trial_ending",
+  3: "user_management",
+  4: "push",
+  5: "sso",
+  6: "scim",
+  7: "messaging",
+  8: "check_in",
+  9: "trial_ending",
 };
 
-/** Recommended default: catch-up messaging unless trial-ending already sent. */
+/** New v3 steps that catch up for in-flight trials (never skipped after first login). */
+export const SOFTPHONE_V3_NEW_STEPS: readonly number[] = [3, 5, 6];
+
 export const SOFTPHONE_MESSAGING_CATCHUP_DEFAULT = true;
 
-export function isSoftphoneSeqV2(sent: readonly number[]): boolean {
-  if (sent.includes(SOFTPHONE_SEQ_MARKER_STEP) || sent.includes(6)) return true;
-  // Migrated check-in without messaging: has 5, no 4, no 6 (legacy never had 5 without 4).
-  if (sent.includes(5) && !sent.includes(4)) return true;
-  // Only 1..3 (or empty): identity under both schemes.
-  if (!sent.includes(4) && !sent.includes(5)) return true;
-  return false;
+export type SoftphoneSeqVersion = 1 | 2 | 3;
+
+export interface SoftphoneMapOpts {
+  /** Explicit version from marker reason / caller. Prefer this over heuristics. */
+  version?: SoftphoneSeqVersion;
+  /** Marker row reason when step 0 is present (softphone_seq_v2 | softphone_seq_v3). */
+  markerReason?: string | null;
+  messagingCatchup?: boolean;
+  /** When false, do not auto-mark new steps 3/5/6 done after ending. Default true. */
+  catchupNewSteps?: boolean;
+}
+
+export function softphoneVersionFromMarker(markerReason: string | null | undefined): SoftphoneSeqVersion | null {
+  if (markerReason === SOFTPHONE_SEQ_MARKER_REASON) return 3;
+  if (markerReason === SOFTPHONE_SEQ_V2_MARKER_REASON) return 2;
+  return null;
 }
 
 /**
- * Map legacy sent/skipped step numbers to v2 content indices + messaging catch-up.
- * Idempotent for already-v2 lists. Strips the step-0 marker from the returned array.
+ * Infer layout version from step numbers alone when no marker reason is available.
+ * Ambiguous mid-sequences (e.g. [1,2,3]) are treated as v2 so old push is not mistaken for user_management.
+ */
+export function inferSoftphoneSeqVersion(sent: readonly number[]): SoftphoneSeqVersion {
+  const raw = sent.filter((s) => s !== SOFTPHONE_SEQ_MARKER_STEP);
+  if (raw.some((s) => s >= 7)) return 3;
+  // Remumbered push without later mail: has 4, no old 3/5/6 slots.
+  if (raw.includes(4) && !raw.includes(3) && !raw.includes(5) && !raw.includes(6)) return 3;
+  // Only 1..2 or empty: identity for claiming new step 3.
+  if (!raw.some((s) => s >= 3)) return 3;
+  // Has 6 → v2 ending (v3 ending is 9).
+  if (raw.includes(6)) return 2;
+  // Has 5 without 4 → v2 check_in without messaging (legacy remap signature).
+  if (raw.includes(5) && !raw.includes(4)) return 2;
+  // Has 3 and/or 4 without high steps → v2 (or v1 with 4=check_in).
+  // Distinguish v1: had check_in as 4 and ending as 5, never had messaging.
+  // After v2 deploy, marker or step 6 usually present. Bare [1,2,3,4,5] without 6 is v1 done.
+  if (raw.includes(5) && raw.includes(4) && !raw.includes(6) && !raw.some((s) => s >= 7)) {
+    // Could be v1 complete (4=check_in, 5=ending) OR v2 mid (4=messaging, 5=check_in).
+    // Prefer v2 (post-messaging era) — safer for current prod. Ending-as-5 is rare now.
+    return 2;
+  }
+  if (raw.includes(3) || raw.includes(4) || raw.includes(5)) return 2;
+  return 3;
+}
+
+export function resolveSoftphoneSeqVersion(sent: readonly number[], opts: SoftphoneMapOpts = {}): SoftphoneSeqVersion {
+  if (opts.version) return opts.version;
+  const fromMarker = softphoneVersionFromMarker(opts.markerReason);
+  if (fromMarker) return fromMarker;
+  return inferSoftphoneSeqVersion(sent);
+}
+
+/** @deprecated Use resolveSoftphoneSeqVersion / isSoftphoneSeqV3. */
+export function isSoftphoneSeqV2(sent: readonly number[]): boolean {
+  return resolveSoftphoneSeqVersion(sent) === 2;
+}
+
+export function isSoftphoneSeqV3(sent: readonly number[], opts: SoftphoneMapOpts = {}): boolean {
+  return resolveSoftphoneSeqVersion(sent, opts) === 3;
+}
+
+/**
+ * Map stored sent/skipped step numbers to v3 content indices + catch-up for new steps.
+ * Idempotent for already-v3 lists. Strips the step-0 marker from the returned array.
  */
 export function mapLegacySoftphoneSentSteps(
   sent: readonly number[],
-  opts: { messagingCatchup?: boolean } = {},
+  opts: SoftphoneMapOpts = {},
 ): number[] {
-  const catchup = opts.messagingCatchup ?? SOFTPHONE_MESSAGING_CATCHUP_DEFAULT;
+  const catchupNew = opts.catchupNewSteps ?? true;
+  const version = resolveSoftphoneSeqVersion(sent, opts);
   const raw = sent.filter((s) => s !== SOFTPHONE_SEQ_MARKER_STEP);
   let mapped: number[];
-  if (isSoftphoneSeqV2(sent)) {
-    mapped = [...raw];
-  } else {
-    mapped = raw.map((s) => LEGACY_SOFTPHONE_STEP_TO_V2[s] ?? s);
-  }
-  const out = [...new Set(mapped)].filter((s) => s >= 1 && s <= 6).sort((a, b) => a - b);
 
-  if (!out.includes(4)) {
-    if (out.includes(6)) {
-      out.push(4); // ending already sent → skip messaging
-    } else if (!catchup && out.includes(5)) {
-      out.push(4); // alternate: past check-in → skip messaging
+  if (version === 3) {
+    mapped = [...raw];
+  } else if (version === 2) {
+    mapped = raw.map((s) => V2_SOFTPHONE_STEP_TO_V3[s] ?? s);
+  } else {
+    mapped = raw.map((s) => V1_SOFTPHONE_STEP_TO_V3[s] ?? s);
+  }
+
+  let out = [...new Set(mapped)].filter((s) => s >= 1 && s <= 9).sort((a, b) => a - b);
+
+  // If trial_ending already terminal, do not catch up new feature emails after it.
+  if (out.includes(9) && catchupNew) {
+    for (const n of SOFTPHONE_V3_NEW_STEPS) {
+      if (!out.includes(n)) out.push(n);
     }
   }
-  return [...new Set(out)].sort((a, b) => a - b);
+
+  // Messaging must not follow ending either.
+  if (!out.includes(7) && out.includes(9)) {
+    out.push(7);
+  } else if (opts.messagingCatchup === false && !out.includes(7) && out.includes(8)) {
+    out.push(7);
+  }
+
+  return [...new Set(out)].filter((s) => s >= 1 && s <= 9).sort((a, b) => a - b);
 }
 
-/** True when DB still has legacy indices that would collide with claiming v2 step 4. */
-export function softphoneDbNeedsRenumber(sent: readonly number[]): boolean {
-  if (isSoftphoneSeqV2(sent)) return false;
-  return sent.includes(4) || sent.includes(5);
+/**
+ * True when DB still has v2/v1 indices that would collide with claiming v3 steps.
+ * Explicit remumber script must run before these trials can send; worker HOLDS them.
+ */
+export function softphoneDbNeedsRenumber(sent: readonly number[], opts: SoftphoneMapOpts = {}): boolean {
+  if (resolveSoftphoneSeqVersion(sent, opts) === 3) return false;
+  const raw = sent.filter((s) => s !== SOFTPHONE_SEQ_MARKER_STEP);
+  return raw.some((s) => s >= 3 && s <= 6);
 }

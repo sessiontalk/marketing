@@ -12,7 +12,7 @@ export function isTeamsProduct(p: string | null | undefined): boolean {
 const EMAIL_RE = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
 const SIP_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.(?:(?:uk|us|asia)\.sip|eu(?:\.sip)?)\.sessiontalk\.io$/i;
 export const MAX_TEST_RECIPIENTS = 10;
-const ALL_STEPS: Step[] = [1, 2, 3, 4, 5, 6];
+const ALL_STEPS: Step[] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 const DEFAULT_STEPS: Step[] = [1, 2, 3, 4, 5];
 
 /** Placeholder token for test sends: the header has the production shape, but the link does nothing (no DB row). */
@@ -24,13 +24,13 @@ export interface TestSequenceInput {
   sipDomain: string;
   accountName?: string;
   firstName?: string;
-  /** Subset of 1..6 to send (e.g. [1]). Default: all steps for the sequence (5, or 6 for softphone). */
+  /** Subset of 1..9 to send (e.g. [1]). Default: all steps for the sequence (5, or 9 for softphone). */
   steps?: Array<number | string>;
   /** true: use the exact production subject (no "[TEST n/N]" prefix), for placement tests. */
   productionSubject?: boolean;
   /** Sequence to sample (default Teams "sessionpbx_trial"). */
   sequence?: keyof typeof NURTURE_SEQUENCES;
-  /** Sample trial end (needed for generic_softphone step 6). Default: now + 2 days. */
+  /** Sample trial end (needed for generic_softphone step 9). Default: now + 2 days. */
   trialEndsAt?: Date | string;
 }
 
@@ -49,7 +49,7 @@ export function parseRecipients(to: string | string[] | null | undefined): strin
 export function parseSteps(steps: Array<number | string> | null | undefined, sequence?: keyof typeof NURTURE_SEQUENCES): Step[] {
   const defaults: Step[] = sequence === "generic_softphone" ? [...ALL_STEPS] : [...DEFAULT_STEPS];
   if (steps == null || (Array.isArray(steps) && steps.length === 0)) return defaults;
-  if (!Array.isArray(steps)) throw new Error("steps must be an array of 1-6");
+  if (!Array.isArray(steps)) throw new Error("steps must be an array of 1-9");
   const set = new Set<Step>();
   for (const s of steps) {
     const n = typeof s === "number" ? s : /^\d+$/.test(String(s).trim()) ? Number(String(s).trim()) : NaN;

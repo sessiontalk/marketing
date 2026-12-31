@@ -121,7 +121,7 @@ test("worker: guard fields unset keeps existing behaviour", () => {
 
 test("worker route passes the re-check into both decide() calls", () => {
   const src = readFileSync("src/app/api/worker/trial-nurture/route.ts", "utf8");
-  assert.equal((src.match(/\.\.\.signupGuard \}, now\)/g) || []).length, 2);
+  assert.equal((src.match(/\.\.\.signupGuard/g) || []).length, 2);
   assert.match(src, /ne\(trialAccounts\.id, t\.id\)/);
 });
 

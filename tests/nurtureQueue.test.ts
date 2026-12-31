@@ -113,9 +113,10 @@ test("retireReason: permanent stops and completed sequences retire; waiting rows
   assert.equal(retireReason("signup_finish_setup", [1, 2], { action: "wait", nextAt: null }), "sequence_complete");
   assert.equal(retireReason("signup_verify_reminder", [1], { action: "wait", nextAt: null }), "sequence_complete");
   assert.equal(retireReason("signup_finish_setup", [1], { action: "wait", nextAt: new Date() }), null);
-  // Softphone with no trial end yet: step 6 can still become due (plan.changed) → keep.
+  // Softphone: incomplete v2/v3 rows stay queued; full v3 (or remapped complete v2) retires.
   assert.equal(retireReason("generic_softphone", [0, 1, 2, 3, 4, 5], { action: "wait", nextAt: null }), null);
   assert.equal(retireReason("generic_softphone", [0, 1, 2, 3, 4, 5, 6], { action: "wait", nextAt: null }), "sequence_complete");
+  assert.equal(retireReason("generic_softphone", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], { action: "wait", nextAt: null }), "sequence_complete");
   assert.equal(retireReason("teams_phone", [1, 2, 3, 4, 5], { action: "send", step: 1 } as any), null);
 });
 

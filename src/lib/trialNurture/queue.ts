@@ -58,7 +58,7 @@ export const SEQUENCE_STEPS: Readonly<Record<string, readonly Step[]>> = {
   teams_phone: [1, 2, 3, 4, 5],
   teams_business: [1, 2, 3, 4, 5],
   hosted_pbx: [1, 2, 3, 4, 5],
-  generic_softphone: [1, 2, 3, 4, 5, 6],
+  generic_softphone: [1, 2, 3, 4, 5, 6, 7, 8, 9],
 };
 
 /** Stop reasons that are permanent for this row (paid/cancelled rows are already out of the queue). */
@@ -73,7 +73,9 @@ export function retireReason(product: string, sentSteps: readonly number[], d: D
   if (d.action !== "wait" || d.nextAt) return null;
   const steps = SEQUENCE_STEPS[product];
   if (!steps) return null;
-  const done = product === "generic_softphone" ? mapLegacySoftphoneSentSteps([...sentSteps] as Step[]) : sentSteps;
+  const done = product === "generic_softphone"
+    ? mapLegacySoftphoneSentSteps([...sentSteps] as Step[])
+    : sentSteps;
   return steps.every((s) => done.includes(s)) ? "sequence_complete" : null;
 }
 
