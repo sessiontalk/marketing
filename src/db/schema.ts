@@ -230,6 +230,36 @@ export const trialNurtureSteps = pgTable(
   (t) => ({ uniq: uniqueIndex("trial_nurture_steps_uniq").on(t.trialAccountId, t.step) })
 );
 
+/**
+ * Per-(contact, sequence, step) send claim for trial nurture.
+ * Blocks duplicate SES sends when the same contact has multiple trial_accounts
+ * running the same sequence (unique only on trial_account_id + step is not enough).
+ * Status: pending (claimed, SES not yet confirmed) | sent | failed.
+ */
+export const nurtureEmailSends = pgTable(
+  "nurture_email_sends",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    contactId: uuid("contact_id").references(() => contacts.id).notNull(),
+    sequenceKey: varchar("sequence_key", { length: 40 }).notNull(),
+    step: integer("step").notNull(),
+    status: varchar("status", { length: 20 }).notNull(), // pending | sent | failed
+    trialAccountId: uuid("trial_account_id").references(() => trialAccounts.id),
+    sesMessageId: varchar("ses_message_id", { length: 255 }),
+    errorMessage: varchar("error_message", { length: 255 }),
+    createdAt: timestamp("created_at").defaultNow(),
+    updatedAt: timestamp("updated_at").defaultNow(),
+  },
+  (t) => ({
+    uniq: uniqueIndex("nurture_email_sends_contact_seq_step_uniq").on(
+      t.contactId,
+      t.sequenceKey,
+      t.step
+    ),
+    contactIdx: index("nurture_email_sends_contact_idx").on(t.contactId),
+  })
+);
+
 /** Dedupe of inbound SessionCloud events. */
 export const processedEvents = pgTable("processed_events", {
   eventId: varchar("event_id", { length: 128 }).primaryKey(),

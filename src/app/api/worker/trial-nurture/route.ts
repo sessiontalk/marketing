@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
-import { activities, contacts, trialAccounts, trialNurtureSteps, unsubscribeTokens } from "@/db/schema";
+import { activities, contacts, nurtureEmailSends, trialAccounts, trialNurtureSteps, unsubscribeTokens } from "@/db/schema";
 import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { isDripSendingEnabled } from "@/lib/killSwitch";
 import { decide, dueAt, render, renderSubject, Step, NURTURE_PRODUCTS, sequenceKey } from "@/lib/trialNurture/schedule";
@@ -13,6 +13,7 @@ import { isExcludedWorkspace, isExcludedEmail, isStep5ManualWorkspace, junkReaso
 import { emailDeliverabilityReason } from "@/lib/trialNurture/mailQuality";
 import { mintConfirmEmailUrl } from "@/lib/trialNurture/confirmEmailLink";
 import { SIGNUP_PRODUCT, VERIFY_REMINDER_PRODUCT, contactTrialHistory, signupCreatedAtOf } from "@/lib/trialNurture/signupEnrolment";
+import { EMAIL_ALREADY_SENT_REASON } from "@/lib/trialNurture/emailSendClaim";
 import { sendEmail, NURTURE_FROM_EMAIL, SIGNUP_NURTURE_FROM_EMAIL, NURTURE_REPLY_TO, LIST_UNSUBSCRIBE_MAILTO } from "@/lib/email";
 import { generateUnsubscribeToken } from "@/lib/tokens";
 import { renderNurtureHtml, escapeHtml, htmlHasUnfilledPlaceholder, htmlToVisibleText, htmlHrefs } from "@/lib/trialNurture/htmlTemplate";
@@ -190,11 +191,37 @@ async function run(req: NextRequest) {
       held++;
       continue;
     }
-    // Claim the step first (unique (trial, step)) so concurrent runs can never double-send.
+    // Claim the step first (unique (trial, step)) so concurrent runs on the SAME trial never double-send.
     const claimed = await db.insert(trialNurtureSteps)
       .values({ trialAccountId: t.id, step: d.step, status: d.action === "skip" ? "skipped" : "sending", reason: d.action === "skip" ? d.reason : null })
       .onConflictDoNothing().returning();
     if (!claimed.length || d.action === "skip") { skipped++; continue; }
+
+    // Per-(contact, sequence, step) claim BEFORE SES: duplicate trial_accounts for the same
+    // email share one inbox; without this, each enrolment sends the same copy independently.
+    const emailClaimed = await db.insert(nurtureEmailSends)
+      .values({
+        contactId: c.id,
+        sequenceKey: key,
+        step: d.step,
+        status: "pending",
+        trialAccountId: t.id,
+      })
+      .onConflictDoNothing()
+      .returning();
+    if (!emailClaimed.length) {
+      await db.update(trialNurtureSteps)
+        .set({ status: "skipped", reason: EMAIL_ALREADY_SENT_REASON })
+        .where(eq(trialNurtureSteps.id, claimed[0].id));
+      console.log(JSON.stringify({
+        level: "info", msg: "trial_nurture_skip_email_claim",
+        trialAccountId: t.id, appId: t.appId, sequence: key, step: d.step, reason: EMAIL_ALREADY_SENT_REASON,
+      }));
+      skipped++;
+      continue;
+    }
+
+    let sesMessageId: string | null = null;
     try {
       assertSafeNurtureText(text, t.sipDomain);
       // bccInternal was set at enrolment and must not be recomputed here.
@@ -209,8 +236,9 @@ async function run(req: NextRequest) {
       const html = renderNurtureHtml({ textBody: text, unsubscribeUrl: unsubUrl, subject, htmlBody });
       if (htmlHasUnfilledPlaceholder(html)) {
         console.log(JSON.stringify({ level: "info", msg: "trial_nurture_hold_unfilled_placeholder", reason: "unfilled_placeholder_html", trialAccountId: t.id, step: d.step }));
-        // Release the claim so it retries next run instead of sending raw braces.
+        // Release both claims so it retries next run instead of sending raw braces.
         await db.delete(trialNurtureSteps).where(eq(trialNurtureSteps.id, claimed[0].id));
+        await db.delete(nurtureEmailSends).where(eq(nurtureEmailSends.id, emailClaimed[0].id));
         held++; continue;
       }
       assertSafeNurtureText(htmlToVisibleText(html) + "\n" + htmlHrefs(html), t.sipDomain);
@@ -219,7 +247,13 @@ async function run(req: NextRequest) {
         from: fromEmail, replyTo: NURTURE_REPLY_TO, bcc, headers,
         tags: { nurture: key, step: String(d.step) },
         configurationSetName: process.env.SES_NURTURE_CONFIGURATION_SET || undefined });
+      sesMessageId = r.id ?? null;
       await db.update(trialNurtureSteps).set({ status: "sent", sesMessageId: r.id }).where(eq(trialNurtureSteps.id, claimed[0].id));
+      // Prefer leaving email claim as pending over clearing it if this update fails after SES:
+      // a stuck pending row blocks a second SES send (safe). Pre-SES failures mark failed below.
+      await db.update(nurtureEmailSends)
+        .set({ status: "sent", sesMessageId: r.id, updatedAt: new Date() })
+        .where(eq(nurtureEmailSends.id, emailClaimed[0].id));
       // Observability: one CRM activity per send (contact timeline). Never fails the send.
       try {
         await db.insert(activities).values({ contactId: c.id, type: "email", performedBy: "trial-nurture",
@@ -232,10 +266,28 @@ async function run(req: NextRequest) {
       sent++;
     } catch (err: any) {
       const error = errorMessage(err);
-      await db.update(trialNurtureSteps).set({ status: "failed", reason: error.slice(0, 64) }).where(eq(trialNurtureSteps.id, claimed[0].id));
-      console.error(JSON.stringify({ level: "error", msg: "trial_nurture_send_failed", trialAccountId: t.id, appId: t.appId, sequence: key, step: d.step, error }));
-      failures.push({ trialAccountId: t.id, appId: t.appId, step: d.step, error });
-      failed++;
+      if (sesMessageId) {
+        // SES already accepted the message: never mark the email claim failed (that would be wrong
+        // and a future reclaim could re-send). Best-effort mark both rows sent; pending still blocks.
+        try {
+          await db.update(trialNurtureSteps).set({ status: "sent", sesMessageId }).where(eq(trialNurtureSteps.id, claimed[0].id));
+          await db.update(nurtureEmailSends)
+            .set({ status: "sent", sesMessageId, updatedAt: new Date() })
+            .where(eq(nurtureEmailSends.id, emailClaimed[0].id));
+        } catch (e: any) {
+          console.log(JSON.stringify({ level: "warn", msg: "trial_nurture_post_send_update_failed", trialAccountId: t.id, step: d.step, err: String(e?.name || "error") }));
+        }
+        console.log(JSON.stringify({ level: "info", msg: "trial_nurture_sent", trialAccountId: t.id, appId: t.appId, sequence: key, step: d.step, sesMessageId, postSendError: error }));
+        sent++;
+      } else {
+        await db.update(trialNurtureSteps).set({ status: "failed", reason: error.slice(0, 64) }).where(eq(trialNurtureSteps.id, claimed[0].id));
+        await db.update(nurtureEmailSends)
+          .set({ status: "failed", errorMessage: error.slice(0, 255), updatedAt: new Date() })
+          .where(eq(nurtureEmailSends.id, emailClaimed[0].id));
+        console.error(JSON.stringify({ level: "error", msg: "trial_nurture_send_failed", trialAccountId: t.id, appId: t.appId, sequence: key, step: d.step, error }));
+        failures.push({ trialAccountId: t.id, appId: t.appId, step: d.step, error });
+        failed++;
+      }
     }
   }
   if (failures.length) {
