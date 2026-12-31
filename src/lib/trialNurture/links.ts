@@ -99,9 +99,9 @@ export function requiredLinkFields(step: Step, product?: string): LinkField[] {
   if (product === "signup_finish_setup") return [];
   if (product === "signup_verify_reminder") return ["verify_url"];
   if (product === "generic_softphone") {
-    // v2: steps 1-4 (and check-in 5) use workspace defaults; step 6 needs billing + trial end date.
-    if (step === 6) return ["accountName", "trial_ends_date"];
-    if (step <= 4) return ["workspace_url"];
+    // v3: steps 1-7 use workspace defaults; check-in 8 uses defaults via render; step 9 needs billing + trial end.
+    if (step === 9) return ["accountName", "trial_ends_date"];
+    if (step <= 7) return ["workspace_url"];
     return [];
   }
   // hosted_pbx copy links only to cloud.sessiontalk.co.uk: billing needs accountName.
@@ -115,6 +115,9 @@ export function requiredLinkFields(step: Step, product?: string): LinkField[] {
       return ["accountName"];
     case 4:
     case 6:
+    case 7:
+    case 8:
+    case 9:
       return [];
   }
 }

@@ -7,7 +7,7 @@ import { NURTURE_COPY } from "../src/lib/trialNurture/copy";
 import { buildTestSequence } from "../src/lib/trialNurture/testSequence";
 
 const ends = new Date("2026-11-05T12:00:00Z");
-test("generic softphone: all 6 steps fill every token incl. subject", () => {
+test("generic softphone: all 9 steps fill every token incl. subject", () => {
   for (const c of GENERIC_SOFTPHONE_COPY) {
     const f = { accountName: "acme", trialEndsAt: ends, product: "generic_softphone", step: c.step };
     const text = render(c.body, "Sam", f), subj = renderSubject(c.subject, "Sam", f);
@@ -22,11 +22,11 @@ test("generic softphone: all 6 steps fill every token incl. subject", () => {
   assert.ok(GENERIC_SOFTPHONE_COPY.every((c) => c.final && !!c.html), "softphone final=true, html present");
   assert.ok(GENERIC_SOFTPHONE_COPY.every((c) => !/provider_directory_url|\{docs_url\}|voip-providers/.test(c.body + (c.html || ""))));
 });
-test("step 6 without trialEndsAt holds and leaves raw token", () => {
-  const c = GENERIC_SOFTPHONE_COPY.find((x) => x.step === 6)!;
-  assert.deepEqual(missingLinkFields(6, { accountName: "acme" }, "generic_softphone"), ["trial_ends_date"]);
-  assert.deepEqual(missingLinkFields(6, {}, "generic_softphone"), ["accountName", "trial_ends_date"]);
-  assert.ok(UNFILLED_PLACEHOLDER_RE.test(renderSubject(c.subject, "Sam", { product: "generic_softphone", step: 6 })));
+test("step 9 without trialEndsAt holds and leaves raw token", () => {
+  const c = GENERIC_SOFTPHONE_COPY.find((x) => x.step === 9)!;
+  assert.deepEqual(missingLinkFields(9, { accountName: "acme" }, "generic_softphone"), ["trial_ends_date"]);
+  assert.deepEqual(missingLinkFields(9, {}, "generic_softphone"), ["accountName", "trial_ends_date"]);
+  assert.ok(UNFILLED_PLACEHOLDER_RE.test(renderSubject(c.subject, "Sam", { product: "generic_softphone", step: 9 })));
 });
 test("hosted/teams unchanged", () => {
   assert.deepEqual(missingLinkFields(5, { accountName: "a" }, "hosted_pbx"), []);
@@ -38,10 +38,11 @@ test("hosted/teams unchanged", () => {
 });
 test("test-sequence softphone sample passes", () => {
   const out = buildTestSequence({ to: "a@b.co", sipDomain: "acme.us.sip.sessiontalk.io", sequence: "generic_softphone", trialEndsAt: ends });
-  assert.equal(out.length, 6);
-  assert.equal(out[1].subject, "[TEST 2/6] Provision users with a QR code, desktop link or SSO");
+  assert.equal(out.length, 9);
+  assert.equal(out[1].subject, "[TEST 2/9] Provision users with a QR code, desktop link or SSO");
   assert.match(out[1].text, /https:\/\/sessiontalk\.io\/enterprise-softphone-sso/);
   assert.match(out[1].text, /https:\/\/sessiontalk\.io\/softphone-provisioning/);
-  assert.equal(out[5].subject, "[TEST 6/6] Your softphone trial ends on 5 November 2026");
-  assert.equal(out[3].subject, "[TEST 4/6] Add messaging to your softphone");
+  assert.equal(out[8].subject, "[TEST 9/9] Your softphone trial ends on 5 November 2026");
+  assert.equal(out[6].subject, "[TEST 7/9] Add messaging to your softphone");
+  assert.equal(out[2].subject, "[TEST 3/9] Add your users and get them into the softphone");
 });

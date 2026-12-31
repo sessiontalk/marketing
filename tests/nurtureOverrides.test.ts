@@ -145,7 +145,8 @@ test("worker route wires the per-contact overrides and counts the catch-up skip 
   assert.match(src, /manualOverride\(\{ cfg: overrides, email: c\.email, appId: t\.appId, product: t\.product, hasAnyStep: done\.some\(\(r\) => r\.step > 0\)/);
   assert.match(src, /const lateAction = manual \? null : lateFirstStepAction/);
   assert.match(src, /const sentTimes = done\.filter\(countsAsEmailed\)/);
-  assert.equal((src.match(/reason: trialNurtureSteps\.reason, createdAt: trialNurtureSteps\.createdAt/g) || []).length, 3);
+  // Initial load + refresh after softphone v3 marker stamp (no auto-renumber selects).
+  assert.equal((src.match(/reason: trialNurtureSteps\.reason, createdAt: trialNurtureSteps\.createdAt/g) || []).length, 2);
   const health = readFileSync("src/app/api/worker/nurture-health/route.ts", "utf8");
   assert.match(health, /mine\.filter\(countsAsEmailed\)/);
 });

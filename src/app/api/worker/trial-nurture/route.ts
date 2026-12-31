@@ -17,7 +17,12 @@ import { sendEmail, NURTURE_FROM_EMAIL, SIGNUP_NURTURE_FROM_EMAIL, NURTURE_REPLY
 import { generateUnsubscribeToken } from "@/lib/tokens";
 import { renderNurtureHtml, escapeHtml, htmlHasUnfilledPlaceholder, htmlToVisibleText, htmlHrefs } from "@/lib/trialNurture/htmlTemplate";
 import { listUnsubscribeHeaders, publicUnsubscribeUrl } from "@/lib/unsubscribe";
-import { softphoneDbNeedsRenumber, SOFTPHONE_SEQ_MARKER_STEP, SOFTPHONE_SEQ_MARKER_REASON } from "@/lib/trialNurture/softphoneStepMap";
+import {
+  softphoneDbNeedsRenumber,
+  softphoneVersionFromMarker,
+  SOFTPHONE_SEQ_MARKER_STEP,
+  SOFTPHONE_SEQ_MARKER_REASON,
+} from "@/lib/trialNurture/softphoneStepMap";
 
 async function run(req: NextRequest) {
   if (!process.env.CRON_SECRET || req.headers.get("authorization") !== `Bearer ${process.env.CRON_SECRET}`)
@@ -83,22 +88,35 @@ async function run(req: NextRequest) {
       held++; continue;
     }
     let done = await db.select({ step: trialNurtureSteps.step, status: trialNurtureSteps.status, reason: trialNurtureSteps.reason, createdAt: trialNurtureSteps.createdAt }).from(trialNurtureSteps).where(eq(trialNurtureSteps.trialAccountId, t.id));
-    // Softphone v2: lazy stamp + renumber legacy indices before decide/claim (idempotent).
+    // Softphone v3: never auto-renumber in the worker. Trials whose stored step indices still
+    // collide with v3 slots are HOLD until scripts/softphone-v3-renumber.ts (or the SQL migration)
+    // is invoked explicitly. New / already-remumbered trials get a v3 marker stamp only.
+    let softphoneMarkerReason: string | null = null;
+    let softphoneSeqVersion: 1 | 2 | 3 | undefined;
     if (t.product === "generic_softphone") {
       const rawSteps = done.map((r) => r.step);
-      if (!rawSteps.includes(SOFTPHONE_SEQ_MARKER_STEP)) {
+      softphoneMarkerReason = done.find((r) => r.step === SOFTPHONE_SEQ_MARKER_STEP)?.reason ?? null;
+      softphoneSeqVersion = softphoneVersionFromMarker(softphoneMarkerReason) ?? undefined;
+      if (softphoneDbNeedsRenumber(rawSteps, { markerReason: softphoneMarkerReason, version: softphoneSeqVersion })) {
+        console.log(JSON.stringify({
+          level: "info",
+          msg: "trial_nurture_hold_softphone_v3_needs_renumber",
+          trialAccountId: t.id,
+          appId: t.appId,
+          steps: rawSteps,
+        }));
+        held++; continue;
+      }
+      if (!rawSteps.includes(SOFTPHONE_SEQ_MARKER_STEP) || softphoneMarkerReason !== SOFTPHONE_SEQ_MARKER_REASON) {
         await db.insert(trialNurtureSteps).values({
           trialAccountId: t.id, step: SOFTPHONE_SEQ_MARKER_STEP, status: "skipped", reason: SOFTPHONE_SEQ_MARKER_REASON,
         }).onConflictDoNothing();
-      }
-      if (softphoneDbNeedsRenumber(rawSteps)) {
-        // 5→6 then 4→5 via temp offsets to satisfy unique (trial, step)
-        await db.execute(sql`UPDATE trial_nurture_steps SET step = step + 100 WHERE trial_account_id = ${t.id} AND step IN (4, 5)`);
-        await db.execute(sql`UPDATE trial_nurture_steps SET step = 6 WHERE trial_account_id = ${t.id} AND step = 105`);
-        await db.execute(sql`UPDATE trial_nurture_steps SET step = 5 WHERE trial_account_id = ${t.id} AND step = 104`);
+        if (softphoneMarkerReason && softphoneMarkerReason !== SOFTPHONE_SEQ_MARKER_REASON) {
+          await db.execute(sql`UPDATE trial_nurture_steps SET reason = ${SOFTPHONE_SEQ_MARKER_REASON} WHERE trial_account_id = ${t.id} AND step = ${SOFTPHONE_SEQ_MARKER_STEP}`);
+        }
         done = await db.select({ step: trialNurtureSteps.step, status: trialNurtureSteps.status, reason: trialNurtureSteps.reason, createdAt: trialNurtureSteps.createdAt }).from(trialNurtureSteps).where(eq(trialNurtureSteps.trialAccountId, t.id));
-      } else if (!rawSteps.includes(SOFTPHONE_SEQ_MARKER_STEP)) {
-        done = await db.select({ step: trialNurtureSteps.step, status: trialNurtureSteps.status, reason: trialNurtureSteps.reason, createdAt: trialNurtureSteps.createdAt }).from(trialNurtureSteps).where(eq(trialNurtureSteps.trialAccountId, t.id));
+        softphoneMarkerReason = SOFTPHONE_SEQ_MARKER_REASON;
+        softphoneSeqVersion = 3;
       }
     }
     // Signup finish-setup re-check before any send: the contact's OTHER trial rows (any plan_status)
@@ -113,10 +131,17 @@ async function run(req: NextRequest) {
     // A manual catch-up skip counts as an email: the next worker email waits >= 24h after it.
     const sentTimes = done.filter(countsAsEmailed).map((r) => (r.createdAt ? new Date(r.createdAt).getTime() : 0));
     const lastSentAt = sentTimes.length ? new Date(Math.max(...sentTimes)) : null;
-    let d = decide({ ...t, product: t.product as any, planStatus: t.planStatus as any, unsubscribed: !!c.unsubscribed, emailVerified: !!c.emailVerified, sentSteps: done.map((r) => r.step as Step), lastSentAt, ...signupGuard }, now);
+    let d = decide({
+      ...t, product: t.product as any, planStatus: t.planStatus as any, unsubscribed: !!c.unsubscribed,
+      emailVerified: !!c.emailVerified, sentSteps: done.map((r) => r.step as Step), lastSentAt,
+      softphoneMarkerReason, softphoneSeqVersion, ...signupGuard,
+    }, now);
     if (d.action === "wait" || d.action === "stop") { await retire(t.id, t.product, done.map((r) => r.step), d); continue; }
     // Sales sends email 05 manually for these tenants: record step 5 as skipped, never send it.
-    if (d.action === "send" && d.step === 5 && isStep5ManualWorkspace(t)) d = { step: 5, action: "skip", reason: "manual_sales" };
+    // Teams/hosted step 5 = trial-ending (manual sales list). Softphone step 5 is SSO — never skip here.
+    if (d.action === "send" && d.step === 5 && t.product !== "generic_softphone" && isStep5ManualWorkspace(t)) {
+      d = { step: 5, action: "skip", reason: "manual_sales" };
+    }
     const key = sequenceKey(t.product)!;
     const copy = copyFor(key, d.step)!;
     // Copy not final (e.g. hosted_pbx / generic_softphone drafts): hold, don't send or claim.

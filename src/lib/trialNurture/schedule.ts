@@ -1,4 +1,4 @@
-import { mapLegacySoftphoneSentSteps } from "./softphoneStepMap";
+import { mapLegacySoftphoneSentSteps, type SoftphoneSeqVersion } from "./softphoneStepMap";
 import { workspaceHost, stepLinkFields, formatTrialEndsDate } from "./links";
 import { signupHistoryReason, verifyReminderTooOld } from "./signupGuards";
 /**
@@ -6,7 +6,7 @@ import { signupHistoryReason, verifyReminderTooOld } from "./signupGuards";
  * Pure decision logic, no I/O, so it is unit-testable. Skip rules are re-checked at send time.
  * Source of truth for rules: sales/sessionpbx/nurture-sequence/README.md
  */
-export type Step = 1 | 2 | 3 | 4 | 5 | 6;
+export type Step = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
 export type Product = "teams_phone" | "teams_business" | "hosted" | "hosted_pbx" | "generic_softphone" | "signup_finish_setup" | "signup_verify_reminder";
 /** Products enrolled in a nurture sequence (sequence key = sequenceKey(product)). */
 export const NURTURE_PRODUCTS = ["teams_phone", "teams_business", "hosted_pbx", "generic_softphone", "signup_finish_setup", "signup_verify_reminder"] as const;
@@ -36,6 +36,10 @@ export interface TrialState {
   /** Contact email_verified; used by signup_verify_reminder skip/upgrade. */
   emailVerified?: boolean;
   sentSteps: Step[];              // steps already sent OR skipped (terminal per step)
+  /** Softphone marker reason (step 0) — disambiguates v2 vs v3 layouts for remapping. */
+  softphoneMarkerReason?: string | null;
+  /** Explicit softphone sequence version when known (from marker / remumber). */
+  softphoneSeqVersion?: SoftphoneSeqVersion;
   /** When the last nurture email actually went out (sent/sending). At most one email per trial per 24h. */
   lastSentAt?: Date | null;
   /** signup_finish_setup re-check: contact has another non-signup trial row (any plan_status). */
@@ -68,15 +72,18 @@ export function dueAt(step: Step, s: TrialState): Date | null {
       default: return null;
     }
   }
-  // Softphone 6-email pack (messaging at +5d): timings from sequence.json
+  // Softphone 9-email pack (v3): timings from trial start (days) / project+1h / ends-2d
   if (s.product === "generic_softphone") {
     switch (step) {
       case 1: return s.projectCreatedAt ? new Date(s.projectCreatedAt.getTime() + H) : null;
-      case 2: return new Date(s.trialStartedAt.getTime() + D);
-      case 3: return new Date(s.trialStartedAt.getTime() + 3 * D);
-      case 4: return new Date(s.trialStartedAt.getTime() + 5 * D); // messaging NEW
-      case 5: return new Date(s.trialStartedAt.getTime() + 7 * D); // check-in (was 4)
-      case 6: return s.trialEndsAt ? new Date(s.trialEndsAt.getTime() - 2 * D) : null; // trial ending (was 5)
+      case 2: return new Date(s.trialStartedAt.getTime() + D); // QR / desktop / SSO intro
+      case 3: return new Date(s.trialStartedAt.getTime() + 2 * D); // user management (NEW)
+      case 4: return new Date(s.trialStartedAt.getTime() + 3 * D); // push (rewritten)
+      case 5: return new Date(s.trialStartedAt.getTime() + 5 * D); // SSO (NEW)
+      case 6: return new Date(s.trialStartedAt.getTime() + 7 * D); // SCIM (NEW)
+      case 7: return new Date(s.trialStartedAt.getTime() + 8 * D); // messaging (was +5d)
+      case 8: return new Date(s.trialStartedAt.getTime() + 10 * D); // check-in (was +7d)
+      case 9: return s.trialEndsAt ? new Date(s.trialEndsAt.getTime() - 2 * D) : null;
     }
   }
   // Teams / hosted_pbx: unchanged 5-step cadence
@@ -86,7 +93,11 @@ export function dueAt(step: Step, s: TrialState): Date | null {
     case 3: return new Date(s.trialStartedAt.getTime() + 3 * D);
     case 4: return new Date(s.trialStartedAt.getTime() + 7 * D);
     case 5: return s.trialEndsAt ? new Date(s.trialEndsAt.getTime() - 2 * D) : null;
-    case 6: return null;
+    case 6:
+    case 7:
+    case 8:
+    case 9:
+      return null;
   }
 }
 
@@ -112,13 +123,14 @@ export function skipReason(step: Step, s: TrialState, now: Date): string | null 
   switch (step) {
     case 1: return s.extensionCount > 0 ? "has_extension" : null;
     case 2:
+      // Softphone: only the day-1 QR/desktop/SSO intro skips after first login.
       if (s.product === "generic_softphone") return s.softphoneFirstLoginAt ? "softphone_login_done" : null;
       return s.softphoneFirstLoginAt && s.firstCallAt ? "softphone_and_call_done" : null;
     case 3:
-      if (s.product === "generic_softphone") return null; // push + branding
+      if (s.product === "generic_softphone") return null; // user management: never skip after login
       return s.product === "teams_phone" ? "teams_phone_plan" : s.carrierConnectedAt ? "carrier_connected" : null;
     case 4:
-      if (s.product === "generic_softphone") return null; // messaging: no skip
+      if (s.product === "generic_softphone") return null; // push
       // Teams/hosted check-in (step 4)
       if (s.lastInboundReplyAt && now.getTime() - s.lastInboundReplyAt.getTime() < 7 * D) return "recent_reply";
       {
@@ -127,15 +139,23 @@ export function skipReason(step: Step, s: TrialState, now: Date): string | null 
       }
       return null;
     case 5:
-      if (s.product === "generic_softphone") {
-        // Softphone check-in (was step 4)
-        if (s.lastInboundReplyAt && now.getTime() - s.lastInboundReplyAt.getTime() < 7 * D) return "recent_reply";
-        const d6 = dueAt(6, s);
-        if (d6 && d6.getTime() - (dueAt(5, s) as Date).getTime() < D) return "collides_with_step6";
-        return null;
-      }
+      if (s.product === "generic_softphone") return null; // SSO (NEW): never skip after login
       return s.paymentMethodAddedAt || s.planStatus === "paid" ? "card_or_paid" : null;
     case 6:
+      if (s.product === "generic_softphone") return null; // SCIM (NEW): never skip after login
+      return s.paymentMethodAddedAt || s.planStatus === "paid" ? "card_or_paid" : null;
+    case 7:
+      return null; // softphone messaging
+    case 8:
+      // Softphone check-in
+      if (s.product === "generic_softphone") {
+        if (s.lastInboundReplyAt && now.getTime() - s.lastInboundReplyAt.getTime() < 7 * D) return "recent_reply";
+        const d9 = dueAt(9, s);
+        if (d9 && d9.getTime() - (dueAt(8, s) as Date).getTime() < D) return "collides_with_step9";
+        return null;
+      }
+      return null;
+    case 9:
       return s.paymentMethodAddedAt || s.planStatus === "paid" ? "card_or_paid" : null;
   }
 }
@@ -143,7 +163,13 @@ export function skipReason(step: Step, s: TrialState, now: Date): string | null 
 /** Returns the single next action for this trial (worker calls repeatedly). */
 export function decide(s: TrialState, now: Date): Decision {
   if (s.product === "generic_softphone") {
-    s = { ...s, sentSteps: mapLegacySoftphoneSentSteps(s.sentSteps) as Step[] };
+    s = {
+      ...s,
+      sentSteps: mapLegacySoftphoneSentSteps(s.sentSteps, {
+        version: s.softphoneSeqVersion,
+        markerReason: s.softphoneMarkerReason,
+      }) as Step[],
+    };
   }
   if (!sequenceKey(s.product)) return { action: "stop", reason: "no_sequence" };
   if (s.unsubscribed) return { action: "stop", reason: "unsubscribed" };
@@ -152,7 +178,9 @@ export function decide(s: TrialState, now: Date): Decision {
   if (s.trialEndsAt && now >= s.trialEndsAt) return { action: "stop", reason: "trial_ended" };
 
   let next: Date | null = null;
-  for (const step of [1, 2, 3, 4, 5, 6] as Step[]) {
+  const softphoneSteps = [1, 2, 3, 4, 5, 6, 7, 8, 9] as Step[];
+  const defaultSteps = [1, 2, 3, 4, 5, 6] as Step[];
+  for (const step of (s.product === "generic_softphone" ? softphoneSteps : defaultSteps)) {
     if (s.sentSteps.includes(step)) continue;
     const at = dueAt(step, s);
     if (!at) continue;
